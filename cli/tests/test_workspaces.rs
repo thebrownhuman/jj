@@ -2801,6 +2801,64 @@ fn test_workspaces_add_forget_colocated() {
 }
 
 #[test]
+fn test_workspaces_forget_colocated_deleted_dir() {
+    let test_env = TestEnvironment::default();
+    test_env.add_config("git.colocate = true");
+    test_env
+        .run_jj_in(".", ["git", "init", "--colocate", "main"])
+        .success();
+    let main_dir = test_env.work_dir("main");
+    main_dir.write_file("file", "contents");
+    main_dir.run_jj(["commit", "-m", "initial"]).success();
+    main_dir
+        .run_jj(["workspace", "add", "-r", "@-", "../secondary"])
+        .success();
+    main_dir
+        .run_jj(["workspace", "add", "-r", "@-", "../other"])
+        .success();
+    let main_repo = git::open(test_env.env_root().join("main"));
+    assert_eq!(git_worktree_ids(&main_repo), ["other", "secondary"]);
+
+    // Delete both workspace directories before forgetting either of them.
+    std::fs::remove_dir_all(test_env.env_root().join("secondary")).unwrap();
+    std::fs::remove_dir_all(test_env.env_root().join("other")).unwrap();
+
+    // Forgetting the workspace still removes Git's record of its worktree,
+    // but only that one: the other deleted worktree is left alone.
+    let output = main_dir.run_jj(["workspace", "forget", "secondary"]);
+    insta::assert_snapshot!(output.normalize_backslash(), @r#"
+    ------- stderr -------
+    Removed Git worktree for "$TEST_ENV/secondary".
+    [EOF]
+    "#);
+    assert_eq!(git_worktree_ids(&main_repo), ["other"]);
+
+    // So a new workspace can be created at the same path.
+    let output = main_dir.run_jj(["workspace", "add", "-r", "@-", "../secondary"]);
+    insta::assert_snapshot!(output.normalize_backslash(), @r#"
+    ------- stderr -------
+    Created Git worktree for the new workspace.
+    Created workspace in "../secondary"
+    Working copy  (@) now at: nppvrztz 0bfa7004 (empty) (no description set)
+    Parent commit (@-)      : qpvuntsm 7b22a8cb initial
+    Added 1 files, modified 0 files, removed 0 files
+    [EOF]
+    "#);
+    assert!(test_env.env_root().join("secondary/.git").is_file());
+    assert_eq!(git_worktree_ids(&main_repo), ["other", "secondary"]);
+
+    // A locked worktree is kept, as `git worktree prune` would keep it.
+    std::fs::write(
+        main_repo.common_dir().join("worktrees/other/locked"),
+        "on a removable drive",
+    )
+    .unwrap();
+    let output = main_dir.run_jj(["workspace", "forget", "other"]);
+    insta::assert_snapshot!(output, @"");
+    assert_eq!(git_worktree_ids(&main_repo), ["other", "secondary"]);
+}
+
+#[test]
 fn test_workspaces_add_colocated_at_revision() {
     let test_env = TestEnvironment::default();
     test_env.add_config("git.colocate = true");

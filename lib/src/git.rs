@@ -85,7 +85,9 @@ use jj_git_backend::git_backend::GitBackend;
 use jj_git_backend::git_backend::GitRepoAtWorkdirError;
 use jj_local_util::file_util::IoResultExt as _;
 use jj_local_util::file_util::PathError;
+use jj_local_util::file_util::canonicalize;
 use jj_local_util::file_util::is_empty_dir;
+use jj_local_util::file_util::normalize_path;
 use tempfile::TempDir;
 use thiserror::Error;
 
@@ -2039,6 +2041,12 @@ pub enum GitUnlinkWorktreeError {
     /// Failed to remove the `.git` gitlink file.
     #[error("Failed to remove .git gitlink file")]
     RemoveGitLink(#[source] PathError),
+    /// Failed to list the repository's worktrees.
+    #[error("Failed to list Git worktrees")]
+    ListWorktrees(#[source] gix::Error),
+    /// Failed to remove a stale worktree's metadata directory.
+    #[error("Failed to remove stale Git worktree metadata")]
+    RemoveWorktreeMetadata(#[source] PathError),
     /// Error from the Git subprocess.
     #[error(transparent)]
     Subprocess(#[from] GitSubprocessError),
@@ -2066,7 +2074,10 @@ pub fn unlink_worktree(
 ) -> Result<bool, GitUnlinkWorktreeError> {
     let dot_git = worktree_path.join(".git");
     if !dot_git.is_file() {
-        return Ok(false);
+        // The gitlink is gone, typically because the workspace directory was
+        // deleted first. Git may still have the worktree registered, which
+        // would make `git worktree add` refuse the same path later.
+        return remove_stale_worktree_metadata(store, worktree_path);
     }
     let git_backend = get_git_backend(store)?;
     // `git worktree remove` isn't used because it deletes the directory
@@ -2080,6 +2091,58 @@ pub fn unlink_worktree(
     let git_ctx = GitSubprocessContext::from_git_backend(git_backend, subprocess_options);
     git_ctx.spawn_worktree_prune()?;
     Ok(true)
+}
+
+/// Removes Git's bookkeeping under `.git/worktrees/` for a worktree at
+/// `worktree_path` whose gitlink no longer exists.
+///
+/// Only entries that `git worktree prune` would also remove are touched, so a
+/// locked worktree is left alone.
+fn remove_stale_worktree_metadata(
+    store: &Store,
+    worktree_path: &Path,
+) -> Result<bool, GitUnlinkWorktreeError> {
+    let Ok(git_backend) = get_git_backend(store) else {
+        return Ok(false);
+    };
+    let git_repo = git_backend.git_repo();
+    let mut removed = false;
+    for worktree in git_repo
+        .worktrees()
+        .map_err(GitUnlinkWorktreeError::ListWorktrees)?
+    {
+        if !worktree.is_prunable() {
+            continue;
+        }
+        let Ok(base) = worktree.base() else {
+            continue;
+        };
+        if !is_same_worktree_path(&base, worktree_path) {
+            continue;
+        }
+        let git_dir = worktree.git_dir();
+        std::fs::remove_dir_all(git_dir)
+            .context(git_dir)
+            .map_err(GitUnlinkWorktreeError::RemoveWorktreeMetadata)?;
+        removed = true;
+    }
+    Ok(removed)
+}
+
+/// Compares two worktree paths, either of which may no longer exist.
+fn is_same_worktree_path(a: &Path, b: &Path) -> bool {
+    let resolve = |path: &Path| {
+        let path = normalize_path(path);
+        // The directory itself may be gone, so only resolve symlinks in its
+        // parent.
+        match (path.parent(), path.file_name()) {
+            (Some(parent), Some(name)) => canonicalize(parent)
+                .map(|parent| parent.join(name))
+                .unwrap_or(path.clone()),
+            _ => path,
+        }
+    };
+    resolve(a) == resolve(b)
 }
 
 /// Error from resetting Git HEAD and index.

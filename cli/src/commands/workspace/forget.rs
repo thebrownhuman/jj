@@ -83,8 +83,9 @@ pub async fn cmd_workspace_forget(
             .iter()
             .filter_map(|ws| {
                 let path = workspace_store.get_workspace_path(ws).ok().flatten()?;
-                // Omit unreachable paths
-                dunce::canonicalize(&path).ok()
+                // Keep paths that no longer exist: Git can still have a
+                // worktree registered there.
+                Some(dunce::canonicalize(&path).unwrap_or(path))
             })
             .collect_vec()
     };
